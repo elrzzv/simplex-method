@@ -9,6 +9,8 @@
 #include <string>
 
 using namespace std;
+constexpr int MAX_ITERATIONS = 1000;
+constexpr double EPS = 1e-6;
 
 // Class for solving systems of linear equations
 class LinearSystemSolver {
@@ -536,15 +538,18 @@ private:
     int artStart; // Index where artificial variables start
     bool isMinimization;
 
+    // Новые поля для отслеживания вырожденности
+    int degenerateIterations; // Счетчик вырожденных итераций подряд
+    vector<int> lastBasis; // Для отслеживания смены базиса
+
 public:
     SimplexSolver(const LinearProgrammingProblem &problem, bool verbose = false)
-        : verbose(verbose), origVars(problem.c.size()) {
+        : verbose(verbose), origVars(problem.c.size()), degenerateIterations(0) {
         // Store original problem
         origC = problem.c;
         varNames = problem.varNames;
         m = problem.A.size();
         problem.type == LinearProgrammingProblem::MINIMIZATION ? isMinimization = true : isMinimization = false;
-
 
         // Count additional variables needed
         int slackCount = 0, surplusCount = 0, artificialCount = 0;
@@ -564,6 +569,7 @@ public:
         // Create simplex table: m constraints + 1 objective row for each phase
         table.resize(m + 2, vector<double>(n + 1, 0.0));
         basis.resize(m, -1);
+        lastBasis = basis; // Инициализируем начальный базис
 
         if (verbose) {
             cout << "  Problem dimensions: " << m << " constraints, "
@@ -640,17 +646,99 @@ public:
             table[m + 1][j] = 0.0;
         }
 
-
         // For minimization problem: we work with -F in simplex table
         double sign = (problem.type == LinearProgrammingProblem::MINIMIZATION) ? -1.0 : 1.0;
         for (int j = 0; j < origVars; j++) {
             table[m + 1][j] = sign * problem.c[j];
         }
 
-
         if (verbose) {
             printTable("Initial table for Phase I");
         }
+    }
+
+    // Новая функция для проверки вырожденности
+    bool isDegenerateSolution() const {
+        for (int i = 0; i < m; i++) {
+            if (fabs(table[i][n]) < EPS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Новая функция для проверки, изменился ли базис (кроме выходящей переменной)
+    bool basisChanged(const vector<int>& oldBasis, int leavingRow, int enteringVar) const {
+        for (int i = 0; i < m; i++) {
+            if (i == leavingRow) {
+                if (oldBasis[i] == enteringVar) return false; // Та же переменная
+            } else {
+                if (oldBasis[i] != basis[i]) return true; // Базис изменился
+            }
+        }
+        return false;
+    }
+
+    // Новая функция для смены базиса без изменения точки
+    bool changeBasisWithoutMoving(int objRow, bool isPhaseI) {
+        if (verbose) {
+            cout << "  Attempting to change basis without moving (degenerate case)\n";
+        }
+
+        // Ищем все вырожденные строки (с нулевой правой частью)
+        vector<int> degenerateRows;
+        for (int i = 0; i < m; i++) {
+            if (fabs(table[i][n]) < EPS) {
+                degenerateRows.push_back(i);
+            }
+        }
+
+        if (degenerateRows.empty()) {
+            if (verbose) cout << "  No degenerate rows found\n";
+            return false;
+        }
+
+        // Для каждой вырожденной строки ищем кандидата на вход
+        for (int row : degenerateRows) {
+            int currentBasis = basis[row];
+
+            // Ищем небазисную переменную с положительным коэффициентом в этой строке
+            for (int j = 0; j < n; j++) {
+                // Skip artificial variables in Phase II
+                if (!isPhaseI && j >= artStart) continue;
+
+                // Проверяем, что переменная не в базисе
+                bool isBasic = false;
+                for (int i = 0; i < m; i++) {
+                    if (basis[i] == j) {
+                        isBasic = true;
+                        break;
+                    }
+                }
+                if (isBasic) continue;
+
+                // Проверяем условие uk[i] > 0 (положительный коэффициент в направлении)
+                if (table[row][j] > EPS) {
+                    // Также проверяем, что оценка не положительна (чтобы не ухудшить)
+                    if (table[objRow][j] > EPS) {
+                        continue; // Эта переменная улучшила бы целевую функцию
+                    }
+
+                    // Выполняем поворот с θ=0
+                    if (verbose) {
+                        cout << "  Changing basis without moving: "
+                             << getVarName(j) << " enters, "
+                             << getVarName(currentBasis) << " leaves (θ=0)\n";
+                    }
+
+                    pivot(row, j);
+                    return true;
+                }
+            }
+        }
+
+        if (verbose) cout << "  No suitable pivot found for basis change without moving\n";
+        return false;
     }
 
     pair<vector<double>, double> solve() {
@@ -672,7 +760,7 @@ public:
             cout << "  Phase I optimal W = " << W_value << endl;
         }
 
-        if (fabs(W_value) > 1e-6) {
+        if (fabs(W_value) > EPS) {
             if (verbose) cout << "  No feasible solution found (artificial variables > 0)\n";
             return {{}, numeric_limits<double>::infinity()};
         }
@@ -792,7 +880,7 @@ private:
             }
         }
         if (n >= 10) cout << " ...";
-        cout << setw(8) << "RHS" << endl;
+        cout << setw(8) << "b" << endl;
 
         // Print rows
         for (int i = 0; i < m; i++) {
@@ -857,10 +945,14 @@ private:
 
     bool simplexIterations(int objRow, bool isPhaseI) {
         int iterations = 0;
-        int maxIterations = 1000;
+        degenerateIterations = 0;
+        vector<int> previousBasis = basis;
 
-        while (iterations < maxIterations) {
+        while (iterations < MAX_ITERATIONS) {
             iterations++;
+
+            // Сохраняем текущий базис для сравнения
+            vector<int> oldBasis = basis;
 
             // Find entering variable (most positive coefficient in objective row)
             int entering = -1;
@@ -897,10 +989,20 @@ private:
             // Find leaving variable (minimum ratio test)
             int leaving = -1;
             double minRatio = numeric_limits<double>::max();
+            bool zeroRatioFound = false;
+            vector<pair<double, int>> candidateRatios; // Для хранения всех кандидатов
 
             for (int i = 0; i < m; i++) {
                 if (table[i][entering] > 1e-10) {
                     double ratio = table[i][n] / table[i][entering];
+
+                    // Проверяем на вырожденность (θk = 0)
+                    if (ratio < EPS) {
+                        zeroRatioFound = true;
+                    }
+
+                    candidateRatios.push_back({ratio, i});
+
                     if (ratio < minRatio - 1e-10) {
                         minRatio = ratio;
                         leaving = i;
@@ -915,6 +1017,66 @@ private:
                 }
             }
 
+            // Явная проверка на вырожденность при вычислении θk
+            bool isDegenerateStep = (minRatio < EPS);
+
+            // Выводим информацию о вычислении θk
+            if (verbose && isDegenerateStep) {
+                cout << "  Degeneracy detected: Ok = " << minRatio
+                     << " (close to zero)\n";
+
+                // Показываем все кандидаты с нулевым отношением
+                cout << "  Candidates with zero ratio: ";
+                bool first = true;
+                for (const auto& cand : candidateRatios) {
+                    if (cand.first < EPS) {
+                        if (!first) cout << ", ";
+                        cout << getVarName(basis[cand.second]) << " (row " << cand.second + 1 << ")";
+                        first = false;
+                    }
+                }
+                if (first) cout << "none";
+                cout << endl;
+            }
+
+            // Обработка случая, когда uk[i] > 0 для нулевой базисной переменной
+            if (isDegenerateStep && zeroRatioFound) {
+                // Проверяем, есть ли нулевые базисные переменные с uk[i] > 0
+                bool zeroVarWithPositiveU = false;
+                for (int i = 0; i < m; i++) {
+                    if (fabs(table[i][n]) < EPS && table[i][entering] > EPS) {
+                        zeroVarWithPositiveU = true;
+                        if (verbose) {
+                            cout << "  Zero basic variable " << getVarName(basis[i])
+                                 << " has u[" << i << "] = " << table[i][entering] << " > 0\n";
+                        }
+                        break;
+                    }
+                }
+
+                if (zeroVarWithPositiveU) {
+                    // Пытаемся сменить базис без изменения точки
+                    if (changeBasisWithoutMoving(objRow, isPhaseI)) {
+                        degenerateIterations++;
+
+                        if (verbose) {
+                            cout << "  Basis changed without moving (degenerate iteration "
+                                 << degenerateIterations << ")\n";
+                        }
+
+                        // Проверяем, не зациклились ли мы
+                        if (degenerateIterations > m * 2) {
+                            if (verbose) {
+                                cout << "  Warning: Too many degenerate iterations, "
+                                     << "possible cycling detected\n";
+                            }
+                        }
+
+                        continue; // Продолжаем с новым базисом
+                    }
+                }
+            }
+
             if (leaving == -1) {
                 if (verbose) {
                     cout << "  Problem is unbounded!\n";
@@ -924,29 +1086,70 @@ private:
                 return false;
             }
 
-            // Check for degeneracy
-            if (fabs(table[leaving][n]) < 1e-6) {
-                if (verbose) {
-                    cout << "  ⚠ Degenerate pivot at iteration " << iterations
-                            << ": basic variable " << getVarName(basis[leaving])
-                            << " = " << table[leaving][n] << endl;
-                }
-            }
+            // Проверка на вырожденность базисной переменной
+            bool isLeavingDegenerate = (fabs(table[leaving][n]) < EPS);
 
+            // Выводим подробную информацию о смене базиса
             if (verbose) {
                 cout << "  Iteration " << iterations << ": "
                         << getVarName(entering) << " enters, "
                         << getVarName(basis[leaving]) << " leaves "
                         << "(pivot: " << table[leaving][entering]
-                        << ", ratio: " << minRatio << ")\n";
+                        << ", ratio: " << minRatio << ")";
+
+                if (isLeavingDegenerate) {
+                    cout << " [DEGENERATE: " << getVarName(basis[leaving])
+                         << " = " << table[leaving][n] << "]";
+                }
+                cout << "\n";
+
+                // Дополнительная информация о типе шага
+                if (isDegenerateStep) {
+                    cout << "  Degenerate step: O = " << minRatio
+                         << " (point doesn't change)\n";
+                } else {
+                    cout << "  Regular step: O = " << minRatio
+                         << " (moving to new point)\n";
+                }
+
+                // Информация о новом базисе
+                cout << "  New basis variables: ";
+                for (int i = 0; i < m; i++) {
+                    if (i > 0) cout << ", ";
+                    cout << getVarName(basis[i])
+                         << " = " << fixed << setprecision(4) << table[i][n];
+                }
+                cout << endl;
+            }
+
+            // Check for degeneracy (старая проверка, оставляем для совместимости)
+            if (fabs(table[leaving][n]) < EPS) {
+                degenerateIterations++;
+                if (verbose) {
+                    cout << "  ⚠ Degenerate pivot at iteration " << iterations
+                            << ": basic variable " << getVarName(basis[leaving])
+                            << " = " << table[leaving][n]
+                            << ", degenerate iterations count: " << degenerateIterations << endl;
+                }
+            } else {
+                degenerateIterations = 0; // Сбрасываем счетчик при невырожденном шаге
             }
 
             // Perform pivot
             pivot(leaving, entering);
 
+            // Проверяем, действительно ли изменился базис
+            bool basisActuallyChanged = basisChanged(oldBasis, leaving, entering);
+            if (verbose && !basisActuallyChanged && isDegenerateStep) {
+                cout << "  Note: Basis composition unchanged (only permutation)\n";
+            }
+
             if (verbose && iterations <= 5) {
                 printTable("After iteration " + to_string(iterations));
             }
+
+            // Сохраняем текущий базис
+            previousBasis = basis;
         }
 
         if (verbose) cout << "  Maximum iterations exceeded\n";
@@ -1069,7 +1272,7 @@ public:
             // Check feasibility: all variables must be non-negative
             bool feasible = true;
             for (int i = 0; i < n; i++) {
-                if (x[i] < -1e-6) {
+                if (x[i] < -EPS) {
                     // Slight negative tolerance
                     feasible = false;
                     if (verbose && totalCombinations <= 10) {
@@ -1088,7 +1291,7 @@ public:
                 for (int j = 0; j < n; j++) {
                     leftSide += problem.A[i][j] * x[j];
                 }
-                if (fabs(leftSide - problem.b[i]) > 1e-6) {
+                if (fabs(leftSide - problem.b[i]) > EPS) {
                     feasible = false;
                     if (verbose) {
                         cout << "    Constraint " << i + 1 << " violated: "
@@ -1305,13 +1508,13 @@ int main() {
         cout << "  Extreme points:      F* = " << extremeValue << endl;
         cout << "  Duality theorem:     F* = " << simplexValue << ", G* = " << dualValue << endl;
 
-        if (abs(simplexValue - extremeValue) < 1e-6) {
+        if (abs(simplexValue - extremeValue) < EPS) {
             cout << "  Results from both methods match!\n";
         } else {
             cout << "  Results differ! Difference: " << abs(simplexValue - extremeValue) << endl;
         }
 
-        if (abs(simplexValue - dualValue) < 1e-6) {
+        if (abs(simplexValue - dualValue) < EPS) {
             cout << "  Duality theorem holds (F* = G*)\n";
         } else {
             cout << "  Duality theorem discrepancy: " << abs(simplexValue - dualValue) << endl;
