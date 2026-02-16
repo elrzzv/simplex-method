@@ -9,7 +9,7 @@
 #include <string>
 
 using namespace std;
-constexpr int MAX_ITERATIONS = 1000;
+//constexpr int MAX_ITERATIONS = 1000;
 constexpr double EPS = 1e-6;
 
 // Class for solving systems of linear equations
@@ -537,80 +537,65 @@ private:
     vector<string> varNames;
     int artStart; // Index where artificial variables start
     bool isMinimization;
+    int max_iterations;
 
-    // Новые поля для отслеживания вырожденности
-    int degenerateIterations; // Счетчик вырожденных итераций подряд
-    vector<int> lastBasis; // Для отслеживания смены базиса
+    // Для отслеживания вырожденности
+    int degenerateIterations;
+    vector<int> lastBasis;
 
 public:
     SimplexSolver(const LinearProgrammingProblem &problem, bool verbose = false)
         : verbose(verbose), origVars(problem.c.size()), degenerateIterations(0) {
-        // Store original problem
+
         origC = problem.c;
         varNames = problem.varNames;
         m = problem.A.size();
-        problem.type == LinearProgrammingProblem::MINIMIZATION ? isMinimization = true : isMinimization = false;
+        isMinimization = (problem.type == LinearProgrammingProblem::MINIMIZATION);
 
-        // Count additional variables needed
+        // Подсчет дополнительных переменных
         int slackCount = 0, surplusCount = 0, artificialCount = 0;
-
         for (const string &sign: problem.signs) {
             if (sign == "<=") slackCount++;
-            else if (sign == ">=") {
-                surplusCount++;
-                artificialCount++;
-            } else if (sign == "=") artificialCount++;
+            else if (sign == ">=") { surplusCount++; artificialCount++; }
+            else if (sign == "=") artificialCount++;
         }
 
-        // Total variables: original + slack + surplus + artificial
         n = origVars + slackCount + surplusCount + artificialCount;
         artStart = origVars + slackCount + surplusCount;
 
-        // Create simplex table: m constraints + 1 objective row for each phase
+        // Создание симплекс-таблицы
         table.resize(m + 2, vector<double>(n + 1, 0.0));
         basis.resize(m, -1);
-        lastBasis = basis; // Инициализируем начальный базис
+        lastBasis = basis;
 
         if (verbose) {
             cout << "  Problem dimensions: " << m << " constraints, "
-                    << origVars << " original variables\n";
+                 << origVars << " original variables\n";
             cout << "  Additional variables: " << slackCount << " slack, "
-                    << surplusCount << " surplus, " << artificialCount << " artificial\n";
+                 << surplusCount << " surplus, " << artificialCount << " artificial\n";
         }
 
-        // Fill constraint matrix
+        // Заполнение матрицы ограничений
         int slackIdx = 0, surplusIdx = 0, artIdx = 0;
-
         for (int i = 0; i < m; i++) {
-            // Original variables
-            for (int j = 0; j < origVars; j++) {
-                table[i][j] = problem.A[i][j];
-            }
+            for (int j = 0; j < origVars; j++) table[i][j] = problem.A[i][j];
+            table[i][n] = problem.b[i]; // RHS
 
-            // RHS
-            table[i][n] = problem.b[i];
-
-            // Additional variables based on constraint type
             if (problem.signs[i] == "<=") {
-                // Slack variable
                 int slackPos = origVars + slackIdx;
                 table[i][slackPos] = 1.0;
                 basis[i] = slackPos;
                 slackIdx++;
-            } else if (problem.signs[i] == ">=") {
-                // Surplus variable (negative)
+            }
+            else if (problem.signs[i] == ">=") {
                 int surplusPos = origVars + slackCount + surplusIdx;
                 table[i][surplusPos] = -1.0;
-
-                // Artificial variable
                 int artPos = artStart + artIdx;
                 table[i][artPos] = 1.0;
                 basis[i] = artPos;
-
-                surplusIdx++;
-                artIdx++;
-            } else if (problem.signs[i] == "=") {
-                // Artificial variable only
+                surplusIdx++; artIdx++;
+            }
+            else if (problem.signs[i] == "=") {
                 int artPos = artStart + artIdx;
                 table[i][artPos] = 1.0;
                 basis[i] = artPos;
@@ -618,200 +603,122 @@ public:
             }
         }
 
-        // Initialize Phase I objective row: minimize W = sum of artificial variables
-        // In simplex table for maximization, we work with -W
-        for (int j = 0; j <= n; j++) {
-            table[m][j] = 0.0;
-        }
+        // ------------------------------------------------------------
+        // КЛЮЧЕВОЕ ИЗМЕНЕНИЕ 1: ГАРАНТИЯ b ≥ 0 (умножаем строки с b<0 на -1)
+        // ------------------------------------------------------------
+        ensureNonNegativeRHS();
 
-        // Set coefficients for artificial variables to -1 in -W row
+        // Инициализация Phase I: минимизация W = сумма искусственных
+        for (int j = 0; j <= n; j++) table[m][j] = 0.0;
+        for (int i = 0; i < m; i++) {
+            if (basis[i] >= artStart) table[m][basis[i]] = -1.0;
+        }
         for (int i = 0; i < m; i++) {
             if (basis[i] >= artStart) {
-                table[m][basis[i]] = -1.0;
+                for (int j = 0; j <= n; j++) table[m][j] += table[i][j];
             }
         }
 
-        // Express artificial variables through non-basic variables
-        // Subtract rows with artificial variables from Phase I objective row
+        // Инициализация Phase II
+        for (int j = 0; j <= n; j++) table[m + 1][j] = 0.0;
+        double sign = isMinimization ? -1.0 : 1.0;
+        for (int j = 0; j < origVars; j++) table[m + 1][j] = sign * problem.c[j];
+
+        max_iterations = tgamma(n+1) / (tgamma(m+1) * tgamma(n-m+1)) * 2;
+
+        if (verbose) printTable("Initial table for Phase I");
+    }
+
+private:
+    // гарантируем b ≥ 0
+    void ensureNonNegativeRHS() {
         for (int i = 0; i < m; i++) {
-            if (basis[i] >= artStart) {
+            if (table[i][n] < -EPS) {
                 for (int j = 0; j <= n; j++) {
-                    table[m][j] += table[i][j];
+                    table[i][j] *= -1;
+                }
+                if (verbose) {
+                    cout << "  Row " << i+1 << " multiplied by -1 (b = "
+                         << -table[i][n] << " → " << table[i][n] << ")\n";
                 }
             }
         }
-
-        // Initialize Phase II objective row: original objective
-        for (int j = 0; j <= n; j++) {
-            table[m + 1][j] = 0.0;
-        }
-
-        // For minimization problem: we work with -F in simplex table
-        double sign = (problem.type == LinearProgrammingProblem::MINIMIZATION) ? -1.0 : 1.0;
-        for (int j = 0; j < origVars; j++) {
-            table[m + 1][j] = sign * problem.c[j];
-        }
-
-        if (verbose) {
-            printTable("Initial table for Phase I");
-        }
     }
 
-    // Новая функция для проверки вырожденности
-    bool isDegenerateSolution() const {
-        for (int i = 0; i < m; i++) {
-            if (fabs(table[i][n]) < EPS) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // Новая функция для проверки, изменился ли базис (кроме выходящей переменной)
-    bool basisChanged(const vector<int>& oldBasis, int leavingRow, int enteringVar) const {
-        for (int i = 0; i < m; i++) {
-            if (i == leavingRow) {
-                if (oldBasis[i] == enteringVar) return false; // Та же переменная
-            } else {
-                if (oldBasis[i] != basis[i]) return true; // Базис изменился
-            }
-        }
-        return false;
-    }
-
-    // Новая функция для смены базиса без изменения точки
-    bool changeBasisWithoutMoving(int objRow, bool isPhaseI) {
-        if (verbose) {
-            cout << "  Attempting to change basis without moving (degenerate case)\n";
-        }
-
-        // Ищем все вырожденные строки (с нулевой правой частью)
-        vector<int> degenerateRows;
-        for (int i = 0; i < m; i++) {
-            if (fabs(table[i][n]) < EPS) {
-                degenerateRows.push_back(i);
-            }
-        }
-
-        if (degenerateRows.empty()) {
-            if (verbose) cout << "  No degenerate rows found\n";
-            return false;
-        }
-
-        // Для каждой вырожденной строки ищем кандидата на вход
-        for (int row : degenerateRows) {
-            int currentBasis = basis[row];
-
-            // Ищем небазисную переменную с положительным коэффициентом в этой строке
-            for (int j = 0; j < n; j++) {
-                // Skip artificial variables in Phase II
-                if (!isPhaseI && j >= artStart) continue;
-
-                // Проверяем, что переменная не в базисе
-                bool isBasic = false;
-                for (int i = 0; i < m; i++) {
-                    if (basis[i] == j) {
-                        isBasic = true;
-                        break;
-                    }
-                }
-                if (isBasic) continue;
-
-                // Проверяем условие uk[i] > 0 (положительный коэффициент в направлении)
-                if (table[row][j] > EPS) {
-                    // Также проверяем, что оценка не положительна (чтобы не ухудшить)
-                    if (table[objRow][j] > EPS) {
-                        continue; // Эта переменная улучшила бы целевую функцию
-                    }
-
-                    // Выполняем поворот с θ=0
-                    if (verbose) {
-                        cout << "  Changing basis without moving: "
-                             << getVarName(j) << " enters, "
-                             << getVarName(currentBasis) << " leaves (θ=0)\n";
-                    }
-
-                    pivot(row, j);
-                    return true;
-                }
-            }
-        }
-
-        if (verbose) cout << "  No suitable pivot found for basis change without moving\n";
-        return false;
-    }
-
+public:
     pair<vector<double>, double> solve() {
-        if (verbose) {
-            cout << "\n=== PHASE I: Minimizing sum of artificial variables ===\n";
-        }
+        if (verbose) cout << "\n=== PHASE I: Minimizing sum of artificial variables ===\n";
 
-        // Phase I: optimize artificial objective
+        // Фаза I
         bool phase1Solved = simplexIterations(m, true);
+        if (!phase1Solved) return {{}, numeric_limits<double>::infinity()};
 
-        if (!phase1Solved) {
-            if (verbose) cout << "  Phase I failed: problem may be unbounded\n";
-            return {{}, numeric_limits<double>::infinity()};
-        }
+        double W_value = -table[m][n];
+        if (verbose) cout << "  Phase I optimal W = " << W_value << endl;
 
-        // Check if optimal W = 0
-        double W_value = -table[m][n]; // Convert -W to W
-        if (verbose) {
-            cout << "  Phase I optimal W = " << W_value << endl;
-        }
-
+        // W > 0 -> несовместна
         if (fabs(W_value) > EPS) {
-            if (verbose) cout << "  No feasible solution found (artificial variables > 0)\n";
+            if (verbose) cout << "  W > 0 -> S is empty, there is no solution\n";
             return {{}, numeric_limits<double>::infinity()};
         }
 
-        // Remove artificial variables from basis if possible
-        bool artificialInBasis = false;
+        // W = 0 -> допустимое решение
+        if (verbose) cout << "  W = 0 -> found x* - support vector\n";
+
+        // проверка на вырожденность
+        bool hasArtificialInBasis = false;
+        bool degenerateCase = false;
+
         for (int i = 0; i < m; i++) {
             if (basis[i] >= artStart) {
-                artificialInBasis = true;
-                // Try to pivot out artificial variable
-                bool replaced = false;
-                for (int j = 0; j < artStart; j++) {
-                    if (fabs(table[i][j]) > 1e-10) {
-                        pivot(i, j);
-                        replaced = true;
-                        if (verbose) {
-                            cout << "  Replaced artificial variable in basis " << i + 1
-                                    << " with variable " << getVarName(j) << endl;
-                        }
-                        break;
+                hasArtificialInBasis = true;
+                // Искусственная переменная в базисе с НУЛЕВЫМ значением = вырожденность
+                if (fabs(table[i][n]) < EPS) {
+                    degenerateCase = true;
+                    if (verbose) {
+                        cout << "  Degenerate case: artificial variable "
+                             << getVarName(basis[i]) << " = 0 in basis\n";
                     }
-                }
-                if (!replaced && verbose) {
-                    cout << "  Warning: artificial variable cannot be pivoted out "
-                            << "(redundant constraint)\n";
                 }
             }
         }
 
-        if (verbose) {
-            cout << "\n=== PHASE II: Optimizing original objective ===\n";
+        // замена базиса при вырожденности опорного вектора
+        if (degenerateCase) {
+            if (verbose) cout << "\n  --- Degenerate case: replacing artificial variables ---\n";
+
+            for (int i = 0; i < m; i++) {
+                if (basis[i] >= artStart && fabs(table[i][n]) < EPS) {
+                    replaceArtificialVariable(i);
+                }
+            }
+
+            if (verbose) {
+                cout << "  --- Replacement complete ---\n";
+                printTable("Basis after artificial replacement");
+            }
+        }
+        else if (hasArtificialInBasis) {
+            if (verbose) {
+                cout << "  Non-degenerate case: artificial variables are non-basic\n";
+                cout << "  Proceeding directly to Phase II\n";
+            }
         }
 
-        // Phase II: optimize original objective
-        // First, reconstruct Phase II objective row
-        for (int j = 0; j <= n; j++) {
-            table[m + 1][j] = 0.0;
-        }
+        // ------------------------------------------------------------
+        // ФАЗА II
+        // ------------------------------------------------------------
+        if (verbose) cout << "\n=== PHASE II: Optimizing original objective ===\n";
 
-        // Set original coefficients with correct sign
-        double sign = (origC[0] > 0 && origC[1] > 0) ? 1.0 : -1.0; // Determine sign based on problem
-        for (int j = 0; j < origVars; j++) {
-            table[m + 1][j] = -origC[j]; // Use negative for minimization in simplex table
-        }
+        // Восстанавливаем исходную целевую функцию
+        for (int j = 0; j <= n; j++) table[m + 1][j] = 0.0;
+        for (int j = 0; j < origVars; j++) table[m + 1][j] = -origC[j];
 
-        // Express through basic variables
+        // Выражаем через базисные переменные
         for (int i = 0; i < m; i++) {
             if (basis[i] < origVars) {
-                // Original variable in basis
                 double coeff = table[m + 1][basis[i]];
-                if (fabs(coeff) > 1e-10) {
+                if (fabs(coeff) > EPS) {
                     for (int j = 0; j <= n; j++) {
                         table[m + 1][j] -= coeff * table[i][j];
                     }
@@ -819,115 +726,83 @@ public:
             }
         }
 
-        // Set artificial variables coefficients to 0 in Phase II
-        for (int j = artStart; j < n; j++) {
-            table[m + 1][j] = 0.0;
-        }
+        // Обнуляем искусственные переменные в целевой функции
+        for (int j = artStart; j < n; j++) table[m + 1][j] = 0.0;
 
-        if (verbose) {
-            printTable("Initial table for Phase II");
-        }
+        if (verbose) printTable("Initial table for Phase II");
 
         bool phase2Solved = simplexIterations(m + 1, false);
+        if (!phase2Solved) return {{}, numeric_limits<double>::infinity()};
 
-        if (!phase2Solved) {
-            if (verbose) cout << "  Phase II failed: problem may be unbounded\n";
-            return {{}, numeric_limits<double>::infinity()};
-        }
-
-        // Extract solution
+        // Извлечение решения
         vector<double> solution(origVars, 0.0);
         for (int i = 0; i < m; i++) {
-            if (basis[i] < origVars) {
-                solution[basis[i]] = table[i][n];
-            }
+            if (basis[i] < origVars) solution[basis[i]] = table[i][n];
         }
 
-        double objective;
-        if (isMinimization) {
-            objective = table[m + 1][n]; // БЕЗ минуса для минимизации!
-        } else {
-            objective = -table[m + 1][n]; // С минусом для максимизации
-        }
+        double objective = isMinimization ? table[m + 1][n] : -table[m + 1][n];
 
-        if (verbose) {
-            cout << "  Optimal solution found\n";
-            cout << "  Objective value: F* = " << objective << endl;
-        }
+        if (verbose) cout << "  Optimal solution found, F* = " << objective << endl;
 
         return {solution, objective};
     }
 
 private:
-    string getVarName(int index) {
-        if (index < origVars) return "x" + to_string(index + 1);
-        else if (index < artStart) {
-            return "v" + to_string(index - origVars + 1);
-        } else return "y" + to_string(index - artStart + 1);
+    // ЗАМЕНА ИСКУССТВЕННОЙ ПЕРЕМЕННОЙ (θ = 0)
+    bool replaceArtificialVariable(int row) {
+        int artificialVar = basis[row];
+
+        if (verbose) {
+            cout << "    Replacing artificial variable " << getVarName(artificialVar)
+                 << " in row " << row + 1 << " (value = " << table[row][n] << ")\n";
+        }
+
+        // Ищем столбец с ненулевым коэффициентом в этой строке
+        for (int j = 0; j < artStart; j++) {
+            // Проверяем, что переменная не в базисе
+            bool isBasic = false;
+            for (int i = 0; i < m; i++) {
+                if (basis[i] == j) { isBasic = true; break; }
+            }
+            if (isBasic) continue;
+
+            // Проверяем ненулевой коэффициент
+            if (fabs(table[row][j]) > EPS) {
+                if (verbose) {
+                    cout << "      Found candidate: " << getVarName(j)
+                         << " with coefficient " << table[row][j] << "\n";
+                }
+
+                // Выполняем поворот с θ = 0
+                pivot(row, j);
+
+                if (verbose) {
+                    cout << "      Replaced with " << getVarName(j) << "\n";
+                }
+                return true;
+            }
+        }
+
+        if (verbose) {
+            cout << "      No suitable replacement found (redundant constraint)\n";
+        }
+        return false;
     }
 
-    void printTable(const string &title) {
-        if (!verbose) return;
-
-        cout << "\n  " << title << ":\n";
-        cout << setw(8) << "Basis" << " |";
-
-        // Print column headers
-        for (int j = 0; j < n; j++) {
-            if (j < 10) {
-                // Limit display to first 10 columns
-                cout << setw(8) << getVarName(j);
-            }
-        }
-        if (n >= 10) cout << " ...";
-        cout << setw(8) << "b" << endl;
-
-        // Print rows
-        for (int i = 0; i < m; i++) {
-            cout << setw(8) << getVarName(basis[i]) << " |";
-            for (int j = 0; j < n; j++) {
-                if (j < 10) {
-                    cout << setw(8) << fixed << setprecision(3) << table[i][j];
-                }
-            }
-            if (n >= 10) cout << " ...";
-            cout << setw(8) << fixed << setprecision(3) << table[i][n] << endl;
-        }
-
-        // Print Phase I objective
-        cout << setw(8) << "-W" << " |";
-        for (int j = 0; j < n; j++) {
-            if (j < 10) {
-                cout << setw(8) << fixed << setprecision(3) << table[m][j];
-            }
-        }
-        if (n >= 10) cout << " ...";
-        cout << setw(8) << fixed << setprecision(3) << table[m][n] << endl;
-
-        // Print Phase II objective
-        cout << setw(8) << "-F" << " |";
-        for (int j = 0; j < n; j++) {
-            if (j < 10) {
-                cout << setw(8) << fixed << setprecision(3) << table[m + 1][j];
-            }
-        }
-        if (n >= 10) cout << " ...";
-        cout << setw(8) << fixed << setprecision(3) << table[m + 1][n] << endl;
+    string getVarName(int index) {
+        if (index < origVars) return "x" + to_string(index + 1);
+        else if (index < artStart) return "s" + to_string(index - origVars + 1);
+        else return "y" + to_string(index - artStart + 1);
     }
 
     void pivot(int row, int col) {
         double pivotElem = table[row][col];
+        if (fabs(pivotElem) < 1e-12) throw runtime_error("Pivot element is zero");
 
-        if (fabs(pivotElem) < 1e-12) {
-            throw runtime_error("Pivot element is zero");
-        }
+        // Нормируем ведущую строку
+        for (int j = 0; j <= n; j++) table[row][j] /= pivotElem;
 
-        // Normalize pivot row
-        for (int j = 0; j <= n; j++) {
-            table[row][j] /= pivotElem;
-        }
-
-        // Update other rows
+        // Обновляем остальные строки
         for (int i = 0; i <= m + 1; i++) {
             if (i != row) {
                 double factor = table[i][col];
@@ -939,36 +814,26 @@ private:
             }
         }
 
-        // Update basis
         basis[row] = col;
     }
 
     bool simplexIterations(int objRow, bool isPhaseI) {
         int iterations = 0;
         degenerateIterations = 0;
-        vector<int> previousBasis = basis;
 
-        while (iterations < MAX_ITERATIONS) {
+        while (iterations < max_iterations) {
             iterations++;
 
-            // Сохраняем текущий базис для сравнения
-            vector<int> oldBasis = basis;
-
-            // Find entering variable (most positive coefficient in objective row)
+            // Поиск вводимой переменной (макс положительная оценка)
             int entering = -1;
             double maxCoeff = 0.0;
 
             for (int j = 0; j < n; j++) {
-                // Skip artificial variables in Phase II
                 if (!isPhaseI && j >= artStart) continue;
 
-                // Skip basic variables
                 bool isBasic = false;
                 for (int i = 0; i < m; i++) {
-                    if (basis[i] == j) {
-                        isBasic = true;
-                        break;
-                    }
+                    if (basis[i] == j) { isBasic = true; break; }
                 }
                 if (isBasic) continue;
 
@@ -978,37 +843,23 @@ private:
                 }
             }
 
-            // If no positive coefficients, optimal solution found
             if (entering == -1) {
-                if (verbose) {
-                    cout << "  Optimal reached at iteration " << iterations << endl;
-                }
+                if (verbose) cout << "  Optimal reached at iteration " << iterations << endl;
                 return true;
             }
 
-            // Find leaving variable (minimum ratio test)
+            // Поиск выводимой переменной (минимум отношения)
             int leaving = -1;
             double minRatio = numeric_limits<double>::max();
-            bool zeroRatioFound = false;
-            vector<pair<double, int>> candidateRatios; // Для хранения всех кандидатов
 
             for (int i = 0; i < m; i++) {
-                if (table[i][entering] > 1e-10) {
+                if (table[i][entering] > EPS) {
                     double ratio = table[i][n] / table[i][entering];
-
-                    // Проверяем на вырожденность (θk = 0)
-                    if (ratio < EPS) {
-                        zeroRatioFound = true;
-                    }
-
-                    candidateRatios.push_back({ratio, i});
-
-                    if (ratio < minRatio - 1e-10) {
+                    if (ratio < minRatio - EPS) {
                         minRatio = ratio;
                         leaving = i;
                     }
-                    // Handle degeneracy: choose variable with smallest index
-                    else if (fabs(ratio - minRatio) < 1e-10) {
+                    else if (fabs(ratio - minRatio) < EPS) {
                         if (leaving == -1 || basis[i] < basis[leaving]) {
                             minRatio = ratio;
                             leaving = i;
@@ -1017,143 +868,65 @@ private:
                 }
             }
 
-            // Явная проверка на вырожденность при вычислении θk
-            bool isDegenerateStep = (minRatio < EPS);
-
-            // Выводим информацию о вычислении θk
-            if (verbose && isDegenerateStep) {
-                cout << "  Degeneracy detected: Ok = " << minRatio
-                     << " (close to zero)\n";
-
-                // Показываем все кандидаты с нулевым отношением
-                cout << "  Candidates with zero ratio: ";
-                bool first = true;
-                for (const auto& cand : candidateRatios) {
-                    if (cand.first < EPS) {
-                        if (!first) cout << ", ";
-                        cout << getVarName(basis[cand.second]) << " (row " << cand.second + 1 << ")";
-                        first = false;
-                    }
-                }
-                if (first) cout << "none";
-                cout << endl;
-            }
-
-            // Обработка случая, когда uk[i] > 0 для нулевой базисной переменной
-            if (isDegenerateStep && zeroRatioFound) {
-                // Проверяем, есть ли нулевые базисные переменные с uk[i] > 0
-                bool zeroVarWithPositiveU = false;
-                for (int i = 0; i < m; i++) {
-                    if (fabs(table[i][n]) < EPS && table[i][entering] > EPS) {
-                        zeroVarWithPositiveU = true;
-                        if (verbose) {
-                            cout << "  Zero basic variable " << getVarName(basis[i])
-                                 << " has u[" << i << "] = " << table[i][entering] << " > 0\n";
-                        }
-                        break;
-                    }
-                }
-
-                if (zeroVarWithPositiveU) {
-                    // Пытаемся сменить базис без изменения точки
-                    if (changeBasisWithoutMoving(objRow, isPhaseI)) {
-                        degenerateIterations++;
-
-                        if (verbose) {
-                            cout << "  Basis changed without moving (degenerate iteration "
-                                 << degenerateIterations << ")\n";
-                        }
-
-                        // Проверяем, не зациклились ли мы
-                        if (degenerateIterations > m * 2) {
-                            if (verbose) {
-                                cout << "  Warning: Too many degenerate iterations, "
-                                     << "possible cycling detected\n";
-                            }
-                        }
-
-                        continue; // Продолжаем с новым базисом
-                    }
-                }
-            }
-
             if (leaving == -1) {
-                if (verbose) {
-                    cout << "  Problem is unbounded!\n";
-                    cout << "  Entering variable " << getVarName(entering)
-                            << " can increase indefinitely\n";
-                }
+                if (verbose) cout << "  Problem is unbounded!\n";
                 return false;
             }
 
-            // Проверка на вырожденность базисной переменной
-            bool isLeavingDegenerate = (fabs(table[leaving][n]) < EPS);
-
-            // Выводим подробную информацию о смене базиса
             if (verbose) {
                 cout << "  Iteration " << iterations << ": "
-                        << getVarName(entering) << " enters, "
-                        << getVarName(basis[leaving]) << " leaves "
-                        << "(pivot: " << table[leaving][entering]
-                        << ", ratio: " << minRatio << ")";
-
-                if (isLeavingDegenerate) {
-                    cout << " [DEGENERATE: " << getVarName(basis[leaving])
-                         << " = " << table[leaving][n] << "]";
-                }
-                cout << "\n";
-
-                // Дополнительная информация о типе шага
-                if (isDegenerateStep) {
-                    cout << "  Degenerate step: O = " << minRatio
-                         << " (point doesn't change)\n";
-                } else {
-                    cout << "  Regular step: O = " << minRatio
-                         << " (moving to new point)\n";
-                }
-
-                // Информация о новом базисе
-                cout << "  New basis variables: ";
-                for (int i = 0; i < m; i++) {
-                    if (i > 0) cout << ", ";
-                    cout << getVarName(basis[i])
-                         << " = " << fixed << setprecision(4) << table[i][n];
-                }
-                cout << endl;
+                     << getVarName(entering) << " enters, "
+                     << getVarName(basis[leaving]) << " leaves "
+                     << "(step = " << minRatio << ")\n";
             }
 
-            // Check for degeneracy (старая проверка, оставляем для совместимости)
-            if (fabs(table[leaving][n]) < EPS) {
-                degenerateIterations++;
-                if (verbose) {
-                    cout << "  ⚠ Degenerate pivot at iteration " << iterations
-                            << ": basic variable " << getVarName(basis[leaving])
-                            << " = " << table[leaving][n]
-                            << ", degenerate iterations count: " << degenerateIterations << endl;
-                }
-            } else {
-                degenerateIterations = 0; // Сбрасываем счетчик при невырожденном шаге
-            }
-
-            // Perform pivot
             pivot(leaving, entering);
-
-            // Проверяем, действительно ли изменился базис
-            bool basisActuallyChanged = basisChanged(oldBasis, leaving, entering);
-            if (verbose && !basisActuallyChanged && isDegenerateStep) {
-                cout << "  Note: Basis composition unchanged (only permutation)\n";
-            }
-
-            if (verbose && iterations <= 5) {
-                printTable("After iteration " + to_string(iterations));
-            }
-
-            // Сохраняем текущий базис
-            previousBasis = basis;
         }
 
         if (verbose) cout << "  Maximum iterations exceeded\n";
         return false;
+    }
+
+    void printTable(const string &title) {
+        if (!verbose) return;
+
+        cout << "\n  " << title << ":\n";
+        cout << setw(8) << "Basis" << " |";
+
+        // Заголовки столбцов
+        vector<int> displayedIndices;
+        for (int j = 0; j < n && j < 8; j++) {
+            cout << setw(8) << getVarName(j);
+            displayedIndices.push_back(j);
+        }
+        if (n > 8) cout << "   ...";
+        cout << setw(8) << "b" << endl;
+
+        // Строки ограничений
+        for (int i = 0; i < m; i++) {
+            cout << setw(8) << getVarName(basis[i]) << " |";
+            for (int j : displayedIndices) {
+                cout << setw(8) << fixed << setprecision(2) << table[i][j];
+            }
+            if (n > 8) cout << "   ...";
+            cout << setw(8) << fixed << setprecision(2) << table[i][n] << endl;
+        }
+
+        // Строка Phase I
+        cout << setw(8) << "-W" << " |";
+        for (int j : displayedIndices) {
+            cout << setw(8) << fixed << setprecision(2) << table[m][j];
+        }
+        if (n > 8) cout << "   ...";
+        cout << setw(8) << fixed << setprecision(2) << table[m][n] << endl;
+
+        // Строка Phase II
+        cout << setw(8) << "-F" << " |";
+        for (int j : displayedIndices) {
+            cout << setw(8) << fixed << setprecision(2) << table[m + 1][j];
+        }
+        if (n > 8) cout << "   ...";
+        cout << setw(8) << fixed << setprecision(2) << table[m + 1][n] << endl;
     }
 };
 
@@ -1313,7 +1086,7 @@ public:
 
             if (verbose) {
                 cout << "  Extreme point #" << validPoints << ": F = "
-                        << fixed << setprecision(4) << value << "\n";
+                        << fixed << setprecision(2) << value << "\n";
                 cout << "    Variables: ";
                 for (int i = 0; i < n; i++) {
                     if (i > 0) cout << ", ";
@@ -1384,7 +1157,6 @@ int main() {
         if (problem.nonNegative[i] == true) nonnegative_quantity++;
     }
 
-
     std::pair<std::string, int> type;
     equations_quantity == restrictions_quantity
         ? type = {"CANONICAL", 1}
@@ -1412,7 +1184,6 @@ int main() {
         cout << endl;
     } else symmetric = problem;
 
-
     // ====== 2. DUAL PROBLEM ======
     cout << "------2. DUAL PROBLEM (y variables)\n";
 
@@ -1432,18 +1203,18 @@ int main() {
     cout << endl;
 
     // ====== 3. SIMPLEX METHOD ======
-    cout << "\n------3. SIMPLEX METHOD (Two-Phase)\n";
+    cout << "\n------3. SIMPLEX METHOD (Two-Phase) - RESULTS ONLY\n";
 
     cout << "1) Simplex method for DIRECT problem:\n";
-    SimplexSolver simplexSolver(canonical, true);
+    SimplexSolver simplexSolver(canonical, false);  // verbose = false
     auto [simplexSolution, simplexValue] = simplexSolver.solve();
 
     if (simplexValue != numeric_limits<double>::infinity()) {
         cout << "  Optimal solution found\n";
-        cout << "  Optimal value: F* = " << simplexValue << endl;
+        cout << "  Optimal value: F* = " <<fixed << setprecision(2) << simplexValue << endl;
         cout << "  Variables: ";
         for (size_t i = 0; i < simplexSolution.size(); i++) {
-            cout << "x" << i + 1 << " = " << fixed << setprecision(4) << simplexSolution[i];
+            cout << "x" << i + 1 << " = " << fixed << setprecision(2) << simplexSolution[i];
             if (i < simplexSolution.size() - 1) cout << ", ";
         }
         cout << endl;
@@ -1454,15 +1225,16 @@ int main() {
 
     cout << "2) Simplex method for DUAL problem:\n";
     LinearProgrammingProblem canonical_dualGeneral = dualGeneral.toCanonical();
-    SimplexSolver dualSimplexSolver(canonical_dualGeneral, true);
+    SimplexSolver dualSimplexSolver(canonical_dualGeneral, false);  // verbose = false
     auto [dualSolution, dualValue] = dualSimplexSolver.solve();
+    dualValue*=-1;
 
     if (dualValue != numeric_limits<double>::infinity()) {
         cout << "  Optimal solution found\n";
         cout << "  Optimal value: G* = " << dualValue << endl;
         cout << "  Variables: ";
         for (size_t i = 0; i < dualSolution.size(); i++) {
-            cout << "y" << i + 1 << " = " << fixed << setprecision(4) << dualSolution[i];
+            cout << "y" << i + 1 << " = " << fixed << setprecision(2) << dualSolution[i];
             if (i < dualSolution.size() - 1) cout << ", ";
         }
         cout << endl;
@@ -1472,10 +1244,10 @@ int main() {
     cout << endl;
 
     // ====== 4. EXTREME POINTS METHOD ======
-    cout << "------4. EXTREME POINTS ENUMERATION METHOD\n";
+    cout << "------4. EXTREME POINTS ENUMERATION METHOD - RESULTS ONLY\n";
     cout << "  (SLE solving method: Gauss method with pivot selection)\n\n";
 
-    ExtremePointsSolver extremeSolver(canonical, true);
+    ExtremePointsSolver extremeSolver(canonical, false);  // verbose = false
     auto [extremeSolution, extremeValue] = extremeSolver.solve();
 
     if (extremeValue != numeric_limits<double>::infinity() &&
@@ -1484,7 +1256,7 @@ int main() {
         cout << "  Optimal value: F* = " << extremeValue << endl;
         cout << "  Variables: ";
         for (size_t i = 0; i < extremeSolution.size(); i++) {
-            cout << "x" << i + 1 << " = " << fixed << setprecision(4) << extremeSolution[i];
+            cout << "x" << i + 1 << " = " << fixed << setprecision(2) << extremeSolution[i];
             if (i < extremeSolution.size() - 1) cout << ", ";
         }
         cout << endl;
@@ -1495,8 +1267,6 @@ int main() {
 
     // ====== 5. RESULTS COMPARISON ======
     cout << "------5. RESULTS COMPARISON\n";
-
-    dualValue*=-1;
 
     bool hasSimplex = (simplexValue != numeric_limits<double>::infinity());
     bool hasExtreme = (extremeValue != numeric_limits<double>::infinity() &&
@@ -1527,86 +1297,158 @@ int main() {
     }
     cout << endl;
 
-    // ====== 6. PARAMETERS AND INTERMEDIATE RESULTS ======
-    cout << "------6. PARAMETERS AND INTERMEDIATE RESULTS\n";
+    // ====== 6. DETAILED ITERATIONS ======
+    cout << "------6. DETAILED ITERATIONS AND INTERMEDIATE RESULTS\n";
 
     char choice;
-    cout << "Do you want to display detailed parameters and intermediate results? (y/n): ";
+    cout << "Do you want to display detailed iterations and intermediate results? (y/n): ";
     cin >> choice;
 
     if (choice == 'y' || choice == 'Y') {
-        cout << "\nDETAILED PARAMETERS:\n";
-        cout << "====================\n";
+        bool continueDetailedView = true;
 
-        cout << "\nProblem dimensions:\n";
-        cout << "  Variables: " << problem.c.size() << endl;
-        cout << "  Constraints: " << problem.A.size() << endl;
+        while (continueDetailedView) {
+            cout << "\n------ DETAILED VIEW MENU ------\n";
+            cout << "Select which method to examine in detail:\n";
+            cout << "  1. Simplex method for DIRECT problem\n";
+            cout << "  2. Simplex method for DUAL problem\n";
+            cout << "  3. Extreme points enumeration method\n";
+            cout << "  4. Problem parameters and statistics\n";
+            cout << "  5. Exit detailed view\n";
+            cout << "Your choice (1-5): ";
 
-        cout << "\nObjective function coefficients:\n  ";
-        for (size_t i = 0; i < problem.c.size(); i++) {
-            cout << "c" << i + 1 << " = " << problem.c[i];
-            if (i < problem.c.size() - 1) cout << ", ";
-        }
+            int detailedChoice;
+            cin >> detailedChoice;
 
-        cout << "\n\nConstraint matrix A (" << problem.A.size() << "x"
-                << (problem.A.empty() ? 0 : problem.A[0].size()) << "):\n";
-        for (size_t i = 0; i < problem.A.size(); i++) {
-            cout << "  ";
-            for (size_t j = 0; j < problem.A[i].size(); j++) {
-                cout << setw(6) << problem.A[i][j];
-            }
-            cout << "   " << problem.signs[i] << " " << problem.b[i] << endl;
-        }
+            switch (detailedChoice) {
+                case 1: {
+                    cout << "\n\n------ DETAILED SIMPLEX ITERATIONS FOR DIRECT PROBLEM ------\n";
+                    SimplexSolver simplexSolverVerbose(canonical, true);
+                    auto [simplexSolutionVerbose, simplexValueVerbose] = simplexSolverVerbose.solve();
 
-        cout << "\nRight-hand sides b:\n  ";
-        for (size_t i = 0; i < problem.b.size(); i++) {
-            cout << "b" << i + 1 << " = " << problem.b[i];
-            if (i < problem.b.size() - 1) cout << ", ";
-        }
+                    cout << "\n------ END OF DETAILED SIMPLEX (DIRECT) ------\n";
+                    break;
+                }
+                case 2: {
+                    cout << "\n\n------ DETAILED SIMPLEX ITERATIONS FOR DUAL PROBLEM ------\n";
+                    SimplexSolver dualSimplexSolverVerbose(canonical_dualGeneral, true);
+                    canonical_dualGeneral.printCompact(LinearProgrammingProblem::GENERAL);
+                    auto [dualSolutionVerbose, dualValueVerbose] = dualSimplexSolverVerbose.solve();
 
-        cout << "\n\nConstraint signs:\n  ";
-        for (size_t i = 0; i < problem.signs.size(); i++) {
-            cout << problem.signs[i];
-            if (i < problem.signs.size() - 1) cout << ", ";
-        }
+                    cout << "\n------ END OF DETAILED SIMPLEX (DUAL) ------\n";
+                    break;
+                }
+                case 3: {
+                    cout << "\n\n------ DETAILED EXTREME POINTS ENUMERATION ------\n";
+                    ExtremePointsSolver extremeSolverVerbose(canonical, true);
+                    auto [extremeSolutionVerbose, extremeValueVerbose] = extremeSolverVerbose.solve();
 
-        cout << "\n\nSign restrictions:\n  ";
-        int nonNegCount = 0;
-        for (size_t i = 0; i < problem.nonNegative.size(); i++) {
-            if (problem.nonNegative[i]) nonNegCount++;
-        }
-        cout << nonNegCount << " non-negative variables";
-        if (nonNegCount > 0) {
-            cout << " (";
-            bool first = true;
-            for (size_t i = 0; i < problem.nonNegative.size(); i++) {
-                if (problem.nonNegative[i]) {
-                    if (!first) cout << ", ";
-                    cout << "x" << i + 1;
-                    first = false;
+                    cout << "\n------ END OF DETAILED EXTREME POINTS ------\n";
+                    break;
+                }
+                case 4: {
+                    cout << "\n\n------ PROBLEM PARAMETERS AND STATISTICS ------\n";
+
+                    cout << "\nProblem dimensions:\n";
+                    cout << "  Variables: " << problem.c.size() << endl;
+                    cout << "  Constraints: " << problem.A.size() << endl;
+
+                    cout << "\nObjective function coefficients:\n  ";
+                    for (size_t i = 0; i < problem.c.size(); i++) {
+                        cout << "c" << i + 1 << " = " << problem.c[i];
+                        if (i < problem.c.size() - 1) cout << ", ";
+                    }
+
+                    cout << "\n\nConstraint matrix A (" << problem.A.size() << "x"
+                            << (problem.A.empty() ? 0 : problem.A[0].size()) << "):\n";
+                    for (size_t i = 0; i < problem.A.size(); i++) {
+                        cout << "  ";
+                        for (size_t j = 0; j < problem.A[i].size(); j++) {
+                            cout << setw(6) << problem.A[i][j];
+                        }
+                        cout << "   " << problem.signs[i] << " " << problem.b[i] << endl;
+                    }
+
+                    cout << "\nRight-hand sides b:\n  ";
+                    for (size_t i = 0; i < problem.b.size(); i++) {
+                        cout << "b" << i + 1 << " = " << problem.b[i];
+                        if (i < problem.b.size() - 1) cout << ", ";
+                    }
+
+                    cout << "\n\nConstraint signs:\n  ";
+                    for (size_t i = 0; i < problem.signs.size(); i++) {
+                        cout << problem.signs[i];
+                        if (i < problem.signs.size() - 1) cout << ", ";
+                    }
+
+                    cout << "\n\nSign restrictions:\n  ";
+                    int nonNegCount = 0;
+                    for (size_t i = 0; i < problem.nonNegative.size(); i++) {
+                        if (problem.nonNegative[i]) nonNegCount++;
+                    }
+                    cout << nonNegCount << " non-negative variables";
+                    if (nonNegCount > 0) {
+                        cout << " (";
+                        bool first = true;
+                        for (size_t i = 0; i < problem.nonNegative.size(); i++) {
+                            if (problem.nonNegative[i]) {
+                                if (!first) cout << ", ";
+                                cout << "x" << i + 1;
+                                first = false;
+                            }
+                        }
+                        cout << " >= 0)";
+                    }
+                    int freeCount = problem.nonNegative.size() - nonNegCount;
+                    cout << "\n  " << freeCount << " free variable";
+                    if (freeCount != 1) cout << "s";
+                    if (freeCount > 0) {
+                        cout << " (";
+                        bool first = true;
+                        for (size_t i = 0; i < problem.nonNegative.size(); i++) {
+                            if (!problem.nonNegative[i]) {
+                                if (!first) cout << ", ";
+                                cout << "x" << i + 1;
+                                first = false;
+                            }
+                        }
+                        cout << ")";
+                    }
+                    cout << endl;
+
+                    cout << "\nCanonical form has " << canonical.c.size() - problem.c.size()
+                            << " additional variables (slack/surplus)\n";
+
+                    cout << "\nSolution statistics:\n";
+                    cout << "  Simplex method (direct): " << (hasSimplex ? "SUCCESS" : "FAILED") << endl;
+                    cout << "  Extreme points method: " << (hasExtreme ? "SUCCESS" : "FAILED") << endl;
+                    cout << "  Dual problem solution: " << (hasDual ? "SUCCESS" : "FAILED") << endl;
+
+                    cout << "\n------ END OF PROBLEM PARAMETERS ------\n";
+                    break;
+                }
+                case 5: {
+                    continueDetailedView = false;
+                    cout << "\nExiting detailed view...\n";
+                    break;
+                }
+                default: {
+                    cout << "\nInvalid choice. Please enter a number between 1 and 5.\n";
+                    break;
                 }
             }
-            cout << " >= 0)";
-        }
-        int freeCount = problem.nonNegative.size() - nonNegCount;
-        cout << "\n  " << freeCount << " free variable";
-        if (freeCount != 1) cout << "s";
-        if (freeCount > 0) {
-            cout << " (";
-            bool first = true;
-            for (size_t i = 0; i < problem.nonNegative.size(); i++) {
-                if (!problem.nonNegative[i]) {
-                    if (!first) cout << ", ";
-                    cout << "x" << i + 1;
-                    first = false;
+
+            if (continueDetailedView && detailedChoice >= 1 && detailedChoice <= 4) {
+                char moreChoice;
+                cout << "\nDo you want to examine another method in detail? (y/n): ";
+                cin >> moreChoice;
+
+                if (moreChoice != 'y' && moreChoice != 'Y') {
+                    continueDetailedView = false;
+                    cout << "\nExiting detailed view...\n";
                 }
             }
-            cout << ")";
         }
-        cout << endl;
-
-        cout << "\nCanonical form has " << canonical.c.size() - problem.c.size()
-                << " additional variables (slack/surplus)\n";
     }
 
     cout << "\n==================================================\n";
